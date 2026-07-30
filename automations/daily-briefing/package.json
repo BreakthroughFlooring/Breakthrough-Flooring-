@@ -1,0 +1,16 @@
+{
+  "name": "daily-briefing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sends the daily WhatsApp briefing",
+  "main": "send.js",
+  "scripts": {
+    "send": "node send.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
