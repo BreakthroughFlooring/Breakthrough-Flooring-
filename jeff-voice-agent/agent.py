@@ -10,8 +10,12 @@ Twilio voice webhook should return TwiML pointing at wss://<host>/ws.
 import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from loguru import logger
+from twilio.rest import Client
+
+from pipecat.frames.frames import LLMTextFrame, TranscriptionFrame
+from pipecat.processors.frame_processor import FrameProcessor
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
@@ -52,9 +56,57 @@ def jeff_prompt() -> str:
 app = FastAPI()
 
 
+class TranscriptLogger(FrameProcessor):
+    """Pass-through processor that logs spoken text to the service log,
+    so every call leaves a transcript we can file afterwards."""
+
+    def __init__(self, role, frame_type):
+        super().__init__()
+        self._role = role
+        self._frame_type = frame_type
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, self._frame_type):
+            text = getattr(frame, "text", "").strip()
+            if text:
+                logger.info(f"TRANSCRIPT {self._role}: {text}")
+        await self.push_frame(frame, direction)
+
+
 @app.get("/health")
 async def health():
     return {"ok": True, "agent": "jeff-overflow"}
+
+
+@app.post("/call")
+async def call(request: Request):
+    """Place one outbound call from the 762 line through this agent.
+
+    Gated by the CALL_TRIGGER_TOKEN env var (header x-call-token).
+    """
+    token = os.environ.get("CALL_TRIGGER_TOKEN", "")
+    if not token or request.headers.get("x-call-token") != token:
+        raise HTTPException(status_code=403, detail="forbidden")
+    body = await request.json()
+    to_number = str(body.get("to", "")).strip()
+    if not to_number.startswith("+"):
+        raise HTTPException(status_code=400, detail="to must be E.164 (+...)")
+    public = os.environ["PUBLIC_WS_URL"].rstrip("/")
+    twiml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<Response><Connect>"
+        f'<Stream url="{public.replace("https://", "wss://")}/ws" />'
+        "</Connect></Response>"
+    )
+    client = Client(
+        os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"]
+    )
+    placed = client.calls.create(
+        to=to_number, from_="+17622515155", twiml=twiml
+    )
+    logger.info(f"Outbound call {placed.sid} to {to_number}")
+    return {"ok": True, "call_sid": placed.sid}
 
 
 @app.websocket("/ws")
@@ -95,8 +147,10 @@ async def ws(websocket: WebSocket):
         [
             transport.input(),
             stt,
+            TranscriptLogger("caller", TranscriptionFrame),
             aggregator.user(),
             llm,
+            TranscriptLogger("jeff", LLMTextFrame),
             tts,
             transport.output(),
             aggregator.assistant(),
