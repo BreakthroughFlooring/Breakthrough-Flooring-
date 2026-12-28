@@ -1,0 +1,38 @@
+# Render Blueprint — Jeff self-hosted voice agent (Channel A deploy)
+# The owner creates the service from this blueprint, then pastes the secret
+# values into the Render dashboard (Service → Environment). sync: false
+# means "not stored in this repo — set it in the dashboard", which is where
+# every secret below must be entered by the owner personally.
+services:
+  - type: web
+    name: jeff-voice-agent
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # FREE for the Lane 3 proof test (owner decision Dec 27, 2026): free web
+    # services spin down when idle and take up to a minute to wake — fine for
+    # one supervised test call, NOT for live traffic. Switch to Starter
+    # before this lane ever takes a real call.
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    envVars:
+      # --- Secrets: owner pastes these into the Render dashboard ---
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      # --- Not a secret: after the first deploy, replace this placeholder
+      # with the service's real https URL (e.g. https://jeff-voice-agent.onrender.com).
+      # outbound.py converts it to wss:// for the Twilio media stream.
+      - key: PUBLIC_WS_URL
+        value: https://REPLACE-AFTER-FIRST-DEPLOY
+      # --- Not a secret: the full Jeff prompt ships inside the image
+      # (AGENT-PROMPT.md, copied next to agent.py in /app).
+      - key: PROMPT_PATH
+        value: /app/AGENT-PROMPT.md
