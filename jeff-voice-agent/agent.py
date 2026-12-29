@@ -112,11 +112,15 @@ async def call(request: Request):
 @app.websocket("/ws")
 async def ws(websocket: WebSocket):
     await websocket.accept()
-    # Twilio sends a start frame with streamSid + callSid; the serializer
-    # handshake helper extracts them.
-    start = await websocket.receive_json()
-    stream_sid = start["start"]["streamSid"]
-    call_sid = start["start"]["callSid"]
+    # Twilio sends a "connected" frame first, then the "start" frame with
+    # streamSid + callSid. Read frames until the start frame arrives.
+    stream_sid = None
+    call_sid = None
+    while stream_sid is None:
+        message = await websocket.receive_json()
+        if message.get("event") == "start":
+            stream_sid = message["start"]["streamSid"]
+            call_sid = message["start"]["callSid"]
     logger.info(f"Call {call_sid} stream {stream_sid}")
 
     transport = FastAPIWebsocketTransport(
