@@ -129,13 +129,18 @@ async def ws(websocket: WebSocket):
             audio_in_enabled=True,
             audio_out_enabled=True,
             vad_analyzer=SileroVADAnalyzer(),
-            serializer=TwilioFrameSerializer(stream_sid=stream_sid),
+            serializer=TwilioFrameSerializer(
+                stream_sid=stream_sid,
+                call_sid=call_sid,
+                account_sid=os.environ["TWILIO_ACCOUNT_SID"],
+                auth_token=os.environ["TWILIO_AUTH_TOKEN"],
+            ),
         ),
     )
 
     stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
     llm = GoogleLLMService(
-        api_key=os.environ["GEMINI_API_KEY"], model="gemini-2.5-flash"
+        api_key=os.environ["GEMINI_API_KEY"], model="gemini-3.5-flash-lite"
     )
     tts = ElevenLabsTTSService(
         api_key=os.environ["ELEVENLABS_API_KEY"],
