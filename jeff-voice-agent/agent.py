@@ -203,9 +203,38 @@ async def ws(websocket: WebSocket):
         )
     logger.info(f"TTS provider: {tts_provider}")
 
+    # Scripted greeting: spoken verbatim as Jeff's first words on every
+    # call, before any LLM generation (the LLM once improvised the company
+    # name when left to greet on its own). Built ONCE here and used for
+    # both the TTSSpeakFrame (queued below) and the LLM context seed, so
+    # the two can never drift apart. Outbound /call requests may pass a
+    # "name", forwarded by Twilio as the caller_name stream parameter.
+    greeting_name = str(custom_parameters.get("caller_name", "")).strip()
+    if greeting_name:
+        greeting = (
+            f"Hi {greeting_name}, I'm Jeff from Breakthrough Flooring. "
+            "How are you doing today?"
+        )
+    else:
+        greeting = (
+            "Hi, I'm Jeff from Breakthrough Flooring. "
+            "How are you doing today?"
+        )
+
+    # Seed the context with the greeting as the first ASSISTANT message.
+    # The greeting is spoken via TTSSpeakFrame, which never enters the
+    # LLM context on its own — without this seed the model doesn't know
+    # it already greeted, and its first generated turn is a SECOND,
+    # inbound-flavored greeting (proof call #3, Dec 30: the caller had
+    # to say "You asked me. You called me."). With the seed, the model's
+    # first turn continues the conversation Jeff already started.
     context = LLMContext(
-        messages=[{"role": "system", "content": jeff_prompt()}]
+        messages=[
+            {"role": "system", "content": jeff_prompt()},
+            {"role": "assistant", "content": greeting},
+        ]
     )
+    logger.info("LLM context seeded with greeting as first assistant message")
     # The one tool Jeff has: end_call. He invokes it when he reaches
     # voicemail and has said he'll hang up (see the prompt's Voicemail
     # section); the handler below actually ends the call.
@@ -245,23 +274,8 @@ async def ws(websocket: WebSocket):
         params=PipelineParams(allow_interruptions=True),
     )
 
-    # Scripted greeting: spoken verbatim as Jeff's first words on every
-    # call, before any LLM generation (the LLM once improvised the company
-    # name when left to greet on its own). Outbound /call requests may pass
-    # a "name", forwarded by Twilio as the caller_name stream parameter.
-    greeting_name = str(custom_parameters.get("caller_name", "")).strip()
-    if greeting_name:
-        greeting = (
-            f"Hi {greeting_name}, I'm Jeff from Breakthrough Flooring. "
-            "How are you doing today?"
-        )
-    else:
-        greeting = (
-            "Hi, I'm Jeff from Breakthrough Flooring. "
-            "How are you doing today?"
-        )
-
-    # Queue the greeting from the TTS service's own on_connected event.
+    # Queue the greeting (built once above, also seeded into the LLM
+    # context) from the TTS service's own on_connected event.
     # That event fires the moment the TTS websocket is actually open
     # (Deepgram connects during processor setup, ElevenLabs when its
     # websocket connects), so the frame is only ever queued once the
