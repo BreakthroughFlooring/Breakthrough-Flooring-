@@ -1,20 +1,23 @@
 """Jeff — self-hosted overflow voice agent (Pipecat + Twilio Media Streams).
 
 Pipeline: Twilio phone audio -> Deepgram STT -> Gemini LLM (Jeff's prompt)
--> ElevenLabs TTS (Jeff's voice) -> Twilio. Runs as a FastAPI service that
-Twilio connects to over a websocket for both inbound and outbound calls.
+-> TTS -> Twilio. TTS provider is switchable via the TTS_PROVIDER env var:
+"deepgram" (default, Deepgram Aura-2 voice) or "elevenlabs" (Jeff's
+ElevenLabs voice, kept as fallback). Runs as a FastAPI service that Twilio
+connects to over a websocket for both inbound and outbound calls.
 
 Start:  .venv/bin/python agent.py        (listens on :8080, path /ws)
 Twilio voice webhook should return TwiML pointing at wss://<host>/ws.
 """
 import os
+from xml.sax.saxutils import escape as xml_escape
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from loguru import logger
 from twilio.rest import Client
 
-from pipecat.frames.frames import LLMTextFrame, TranscriptionFrame
+from pipecat.frames.frames import LLMTextFrame, TranscriptionFrame, TTSSpeakFrame
 from pipecat.processors.frame_processor import FrameProcessor
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -27,6 +30,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.deepgram.tts import DeepgramTTSService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.transports.websocket.fastapi import (
@@ -92,11 +96,21 @@ async def call(request: Request):
     to_number = str(body.get("to", "")).strip()
     if not to_number.startswith("+"):
         raise HTTPException(status_code=400, detail="to must be E.164 (+...)")
+    # Optional callee name: forwarded to the websocket session as a Stream
+    # parameter so Jeff's scripted greeting can use it.
+    caller_name = str(body.get("name", "")).strip()
+    param_xml = ""
+    if caller_name:
+        param_xml = (
+            f'<Parameter name="caller_name" '
+            f'value="{xml_escape(caller_name, {'"': "&quot;"})}" />'
+        )
     public = os.environ["PUBLIC_WS_URL"].rstrip("/")
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
-        f'<Stream url="{public.replace("https://", "wss://")}/ws" />'
+        f'<Stream url="{public.replace("https://", "wss://")}/ws">'
+        f"{param_xml}</Stream>"
         "</Connect></Response>"
     )
     client = Client(
@@ -116,11 +130,13 @@ async def ws(websocket: WebSocket):
     # streamSid + callSid. Read frames until the start frame arrives.
     stream_sid = None
     call_sid = None
+    custom_parameters = {}
     while stream_sid is None:
         message = await websocket.receive_json()
         if message.get("event") == "start":
             stream_sid = message["start"]["streamSid"]
             call_sid = message["start"]["callSid"]
+            custom_parameters = message["start"].get("customParameters") or {}
     logger.info(f"Call {call_sid} stream {stream_sid}")
 
     transport = FastAPIWebsocketTransport(
@@ -142,10 +158,20 @@ async def ws(websocket: WebSocket):
     llm = GoogleLLMService(
         api_key=os.environ["GEMINI_API_KEY"], model="gemini-3.5-flash-lite"
     )
-    tts = ElevenLabsTTSService(
-        api_key=os.environ["ELEVENLABS_API_KEY"],
-        voice_id="cjVigY5qzO86Huf0OWal",  # Jeff's voice
-    )
+    # TTS provider switch: TTS_PROVIDER=deepgram (default) uses Deepgram
+    # Aura-2; TTS_PROVIDER=elevenlabs restores Jeff's ElevenLabs voice.
+    tts_provider = os.getenv("TTS_PROVIDER", "deepgram").strip().lower()
+    if tts_provider == "elevenlabs":
+        tts = ElevenLabsTTSService(
+            api_key=os.environ["ELEVENLABS_API_KEY"],
+            voice_id="cjVigY5qzO86Huf0OWal",  # Jeff's voice
+        )
+    else:
+        tts = DeepgramTTSService(
+            api_key=os.environ["DEEPGRAM_API_KEY"],
+            settings=DeepgramTTSService.Settings(voice="aura-2-arcas-en"),
+        )
+    logger.info(f"TTS provider: {tts_provider}")
 
     context = LLMContext(
         messages=[{"role": "system", "content": jeff_prompt()}]
@@ -169,6 +195,28 @@ async def ws(websocket: WebSocket):
         pipeline,
         params=PipelineParams(allow_interruptions=True),
     )
+
+    # Scripted greeting: spoken verbatim as Jeff's first words on every
+    # call, before any LLM generation (the LLM once improvised the company
+    # name when left to greet on its own). Outbound /call requests may pass
+    # a "name", forwarded by Twilio as the caller_name stream parameter.
+    greeting_name = str(custom_parameters.get("caller_name", "")).strip()
+    if greeting_name:
+        greeting = (
+            f"Hi {greeting_name}, I'm Jeff from Breakthrough Flooring. "
+            "How are you doing today?"
+        )
+    else:
+        greeting = (
+            "Hi, I'm Jeff from Breakthrough Flooring. "
+            "How are you doing today?"
+        )
+
+    @transport.event_handler("on_client_connected")
+    async def _greet_on_connect(transport_, websocket_):
+        logger.info(f"Speaking scripted greeting: {greeting}")
+        await task.queue_frames([TTSSpeakFrame(greeting)])
+
     runner = PipelineRunner()
     await runner.run(task)
 
