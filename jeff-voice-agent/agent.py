@@ -3,7 +3,8 @@
 Pipeline: Twilio phone audio -> Deepgram STT -> Gemini LLM (Jeff's prompt)
 -> TTS -> Twilio. TTS provider is switchable via the TTS_PROVIDER env var:
 "deepgram" (default, Deepgram Aura-2 voice) or "elevenlabs" (Jeff's
-ElevenLabs voice, kept as fallback). Runs as a FastAPI service that Twilio
+ElevenLabs voice, kept as fallback). The Deepgram voice itself is chosen
+by DEEPGRAM_TTS_VOICE (default "aura-2-arcas-en"). Runs as a FastAPI service that Twilio
 connects to over a websocket for both inbound and outbound calls.
 
 Start:  .venv/bin/python agent.py        (listens on :8080, path /ws)
@@ -167,9 +168,29 @@ async def ws(websocket: WebSocket):
             voice_id="cjVigY5qzO86Huf0OWal",  # Jeff's voice
         )
     else:
+        # Deepgram voice, env-driven (DEEPGRAM_TTS_VOICE) so a voice swap
+        # is a Render dashboard edit, not a code push. In pipecat 1.19 the
+        # Deepgram TTS service treats the voice AS its model:
+        # _connect_websocket() builds the speak URL from settings.voice,
+        # _update_settings() syncs settings.model from voice, and metrics
+        # read settings.model. Passing only Settings(voice=...) leaves
+        # settings.model unset (None) — an incomplete store; the deprecated
+        # voice= constructor arg sets BOTH model and voice. Set both here
+        # through the canonical Settings API so the resolved model/voice
+        # are the chosen voice.
+        tts_voice = (
+            os.getenv("DEEPGRAM_TTS_VOICE", "aura-2-arcas-en").strip()
+            or "aura-2-arcas-en"
+        )
         tts = DeepgramTTSService(
             api_key=os.environ["DEEPGRAM_API_KEY"],
-            settings=DeepgramTTSService.Settings(voice="aura-2-arcas-en"),
+            settings=DeepgramTTSService.Settings(
+                model=tts_voice, voice=tts_voice
+            ),
+        )
+        logger.info(
+            f"Deepgram TTS resolved: model={tts.settings.model} "
+            f"voice={tts.settings.voice}"
         )
     logger.info(f"TTS provider: {tts_provider}")
 
@@ -212,12 +233,40 @@ async def ws(websocket: WebSocket):
             "How are you doing today?"
         )
 
+    # Queue the greeting at the earliest reliable point in the lifecycle.
+    # The Twilio "start" frame has already been processed above and the
+    # pipeline is built, so the greeting text is final. Frames queued on
+    # the task before runner.run() wait in the worker's push queue, which
+    # only drains after the StartFrame has crossed the whole pipeline —
+    # so this cannot overtake startup, and it removes the old trigger's
+    # extra round trip: on_client_connected fires inside the transport
+    # input's StartFrame handling, after which the frame still had to be
+    # queued and travel the pipeline (seconds of dead air on the Dec 30
+    # proof call). The handler stays as a guarded fallback.
+    greeting_queued = False
+
+    async def _queue_greeting(source: str):
+        nonlocal greeting_queued
+        if greeting_queued:
+            return
+        await task.queue_frames([TTSSpeakFrame(greeting)])
+        greeting_queued = True
+        logger.info(f"GREETING queued (via {source}): {greeting}")
+
     @transport.event_handler("on_client_connected")
     async def _greet_on_connect(transport_, websocket_):
-        logger.info(f"Speaking scripted greeting: {greeting}")
-        await task.queue_frames([TTSSpeakFrame(greeting)])
+        await _queue_greeting("on_client_connected fallback")
+
+    try:
+        await _queue_greeting("pre-run, pipeline built")
+    except Exception as e:
+        logger.error(
+            f"Early greeting queue failed ({e}); "
+            "the on_client_connected fallback will deliver it"
+        )
 
     runner = PipelineRunner()
+    logger.info("Pipeline starting")
     await runner.run(task)
 
 
