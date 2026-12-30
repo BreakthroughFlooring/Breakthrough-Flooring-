@@ -10,6 +10,7 @@ connects to over a websocket for both inbound and outbound calls.
 Start:  .venv/bin/python agent.py        (listens on :8080, path /ws)
 Twilio voice webhook should return TwiML pointing at wss://<host>/ws.
 """
+import asyncio
 import os
 from xml.sax.saxutils import escape as xml_escape
 
@@ -18,8 +19,16 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket
 from loguru import logger
 from twilio.rest import Client
 
-from pipecat.frames.frames import LLMTextFrame, TranscriptionFrame, TTSSpeakFrame
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import (
+    EndFrame,
+    LLMTextFrame,
+    TranscriptionFrame,
+    TTSSpeakFrame,
+)
 from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.llm_service import FunctionCallParams
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
@@ -197,6 +206,25 @@ async def ws(websocket: WebSocket):
     context = LLMContext(
         messages=[{"role": "system", "content": jeff_prompt()}]
     )
+    # The one tool Jeff has: end_call. He invokes it when he reaches
+    # voicemail and has said he'll hang up (see the prompt's Voicemail
+    # section); the handler below actually ends the call.
+    context.set_tools(
+        ToolsSchema(
+            standard_tools=[
+                FunctionSchema(
+                    name="end_call",
+                    description=(
+                        "End the phone call. Use this after leaving a "
+                        "voicemail message and saying you will hang up, "
+                        "so the call actually disconnects."
+                    ),
+                    properties={},
+                    required=[],
+                )
+            ]
+        )
+    )
     aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -233,16 +261,19 @@ async def ws(websocket: WebSocket):
             "How are you doing today?"
         )
 
-    # Queue the greeting at the earliest reliable point in the lifecycle.
-    # The Twilio "start" frame has already been processed above and the
-    # pipeline is built, so the greeting text is final. Frames queued on
-    # the task before runner.run() wait in the worker's push queue, which
-    # only drains after the StartFrame has crossed the whole pipeline —
-    # so this cannot overtake startup, and it removes the old trigger's
-    # extra round trip: on_client_connected fires inside the transport
-    # input's StartFrame handling, after which the frame still had to be
-    # queued and travel the pipeline (seconds of dead air on the Dec 30
-    # proof call). The handler stays as a guarded fallback.
+    # Queue the greeting from the TTS service's own on_connected event.
+    # That event fires the moment the TTS websocket is actually open
+    # (Deepgram connects during processor setup, ElevenLabs when its
+    # websocket connects), so the frame is only ever queued once the
+    # TTS can synthesize it. Queued frames wait in the worker's push
+    # queue, which drains only after the StartFrame has crossed the
+    # whole pipeline — so the greeting is spoken as the pipeline starts,
+    # with the TTS ready. Queuing the frame before runner.run() instead
+    # (the v2 approach) lost it entirely on the Dec 30 round-2 proof
+    # call: it was never synthesized. The transport's on_client_connected
+    # stays as a guarded fallback (the round-1 mechanism, proven to
+    # synthesize); the guard flag makes whichever fires first win and
+    # prevents a double greeting.
     greeting_queued = False
 
     async def _queue_greeting(source: str):
@@ -253,17 +284,32 @@ async def ws(websocket: WebSocket):
         greeting_queued = True
         logger.info(f"GREETING queued (via {source}): {greeting}")
 
+    @tts.event_handler("on_connected")
+    async def _greet_on_tts_connected(tts_service):
+        await _queue_greeting("tts on_connected")
+
     @transport.event_handler("on_client_connected")
     async def _greet_on_connect(transport_, websocket_):
         await _queue_greeting("on_client_connected fallback")
 
-    try:
-        await _queue_greeting("pre-run, pipeline built")
-    except Exception as e:
-        logger.error(
-            f"Early greeting queue failed ({e}); "
-            "the on_client_connected fallback will deliver it"
-        )
+    # end_call tool handler: when Jeff says he'll hang up (voicemail),
+    # the call must actually end. Report the tool result right away so
+    # his spoken line isn't blocked, then queue an EndFrame ~5s later,
+    # once the line has had time to play. EndFrame is the framework's
+    # queueable end-of-pipeline frame — the worker stops once it has
+    # crossed the pipeline.
+    async def _end_call(params: FunctionCallParams):
+        logger.info("end_call tool invoked — call ends in ~5s")
+        await params.result_callback({"status": "ending call"})
+
+        async def _end_later():
+            await asyncio.sleep(5)
+            await task.queue_frames([EndFrame()])
+            logger.info("EndFrame queued (end_call tool)")
+
+        asyncio.create_task(_end_later())
+
+    llm.register_function("end_call", _end_call)
 
     runner = PipelineRunner()
     logger.info("Pipeline starting")
