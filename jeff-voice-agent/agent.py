@@ -23,6 +23,7 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     EndFrame,
+    LLMRunFrame,
     LLMTextFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
@@ -62,8 +63,10 @@ def jeff_prompt() -> str:
     except OSError:
         return (
             "You are Jeff with Breakthrough Flooring. Your only goal is to book "
-            "a free in-home flooring estimate. Never quote prices. If asked for "
-            "a team member, offer to transfer to 770-230-5091."
+            "a free in-home flooring estimate. Never quote prices. If a caller "
+            "asks for a real person or a team member, say 'Of course — let me "
+            "connect you to the team right now' and use the transfer_call tool "
+            "to transfer them to 678-886-4023."
         )
 
 
@@ -90,7 +93,11 @@ class TranscriptLogger(FrameProcessor):
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "agent": "jeff-overflow"}
+    return {
+        "ok": True,
+        "agent": "jeff-overflow",
+        "features": ["end_call", "transfer_call"],
+    }
 
 
 @app.post("/call")
@@ -235,9 +242,11 @@ async def ws(websocket: WebSocket):
         ]
     )
     logger.info("LLM context seeded with greeting as first assistant message")
-    # The one tool Jeff has: end_call. He invokes it when he reaches
-    # voicemail and has said he'll hang up (see the prompt's Voicemail
-    # section); the handler below actually ends the call.
+    # Jeff's tools: end_call and transfer_call. He invokes end_call when
+    # he reaches voicemail and has said he'll hang up (see the prompt's
+    # Voicemail section); transfer_call is the owner's ALWAYS TRANSFER
+    # rule (Dec 31, 2026) — a caller who asks for a real person gets one.
+    # The handlers below do the actual work.
     context.set_tools(
         ToolsSchema(
             standard_tools=[
@@ -250,7 +259,22 @@ async def ws(websocket: WebSocket):
                     ),
                     properties={},
                     required=[],
-                )
+                ),
+                FunctionSchema(
+                    name="transfer_call",
+                    description=(
+                        "Transfer the live call to the Breakthrough "
+                        "Flooring team at 678-886-4023. Call this "
+                        "IMMEDIATELY when the caller asks for a real "
+                        "person, a human, a live person, a representative, "
+                        "a team member, the owner, Matheus or Miqueias, or "
+                        "insists on speaking to one. Say the line 'Of "
+                        "course — let me connect you to the team right "
+                        "now' first, then call this tool."
+                    ),
+                    properties={},
+                    required=[],
+                ),
             ]
         )
     )
@@ -324,6 +348,64 @@ async def ws(websocket: WebSocket):
         asyncio.create_task(_end_later())
 
     llm.register_function("end_call", _end_call)
+
+    # transfer_call tool handler: the owner's ALWAYS TRANSFER rule
+    # (Dec 31, 2026 — "Always transfer to us"). When Jeff says he'll
+    # connect the caller to the team, the call must actually move:
+    # report the tool result right away so his spoken line isn't
+    # blocked, then ~3s later (once the line has had time to play)
+    # redirect the live Twilio call with TwiML that dials the team.
+    # Updating the call's TwiML replaces the media stream on Twilio's
+    # side; queue an EndFrame shortly after a successful redirect so
+    # the local pipeline tears down too. If the redirect fails, Jeff
+    # must not dead-end: log the failure, put a note in the context
+    # and run the LLM so he apologizes and takes a name, number and
+    # message (the prompt's fallback).
+    TRANSFER_TARGET = "+16788864023"
+
+    async def _transfer_call(params: FunctionCallParams):
+        logger.info(f"TRANSFER invoked (target {TRANSFER_TARGET})")
+        await params.result_callback({"status": "transferring"})
+
+        async def _transfer_later():
+            await asyncio.sleep(3)
+            twiml = (
+                "<Response>"
+                f'<Dial callerId="+17622515155">{TRANSFER_TARGET}</Dial>'
+                "</Response>"
+            )
+            try:
+                client = Client(
+                    os.environ["TWILIO_ACCOUNT_SID"],
+                    os.environ["TWILIO_AUTH_TOKEN"],
+                )
+                updated = await asyncio.to_thread(
+                    client.calls(call_sid).update, twiml=twiml
+                )
+                logger.info(
+                    f"TRANSFER redirect accepted, call {updated.sid}"
+                )
+            except Exception as e:
+                logger.error(f"TRANSFER FAILED: {e}")
+                context.add_message(
+                    {
+                        "role": "user",
+                        "content": (
+                            "The transfer failed. Apologize briefly, "
+                            "take the caller's name, number and a short "
+                            "message, and promise a same-day callback."
+                        ),
+                    }
+                )
+                await task.queue_frames([LLMRunFrame()])
+                return
+            await asyncio.sleep(2)
+            await task.queue_frames([EndFrame()])
+            logger.info("EndFrame queued (transfer_call tool)")
+
+        asyncio.create_task(_transfer_later())
+
+    llm.register_function("transfer_call", _transfer_call)
 
     runner = PipelineRunner()
     logger.info("Pipeline starting")
